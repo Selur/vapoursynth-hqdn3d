@@ -1,7 +1,7 @@
 project('hqdn3d', 'cpp',
   default_options : ['buildtype=release', 'b_ndebug=if-release', 'cpp_std=c++14'],
   meson_version : '>=0.64.0',
-  version : '1.1.2'
+  version : '1.1.3'
 )
 
 sources = ['src/hqdn3d.cpp']
@@ -37,7 +37,7 @@ else
 endif
 
 shared_module('hqdn3d', sources,
-  dependencies : vapoursynth_dep,
+  dependencies : [vapoursynth_dep, dependency('threads')],
     install : true,
   install_dir : install_dir,
   gnu_symbol_visibility : 'hidden',

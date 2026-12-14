@@ -24,10 +24,74 @@
 #include <cstdlib>
 #include <cstdint>
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include <VapourSynth4.h>
 #include <VSHelper4.h>
+
+// Fixed worker threads for the rows of one frame: run(n, job) calls job(0 .. n-1) with every index on its own thread at
+// the same time (the caller takes index 0), so jobs may wait for each other.
+class RowPool {
+public:
+    explicit RowPool(int workers) {
+        for (int i = 1; i <= workers; i++)
+            threads_.emplace_back([this, i] { loop(i); });
+    }
+    ~RowPool() {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto &t : threads_)
+            t.join();
+    }
+    int size() const { return static_cast<int>(threads_.size()) + 1; }
+    void run(const std::function<void(int)> &job) {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            job_ = &job;
+            pending_ = static_cast<int>(threads_.size());
+            ++generation_;
+        }
+        cv_.notify_all();
+        job(0);
+        std::unique_lock<std::mutex> lock(m_);
+        done_.wait(lock, [this] { return pending_ == 0; });
+        job_ = nullptr;
+    }
+private:
+    void loop(int index) {
+        long long seen = 0;
+        for (;;) {
+            const std::function<void(int)> *job;
+            {
+                std::unique_lock<std::mutex> lock(m_);
+                cv_.wait(lock, [&] { return stop_ || generation_ != seen; });
+                if (stop_)
+                    return;
+                seen = generation_;
+                job = job_;
+            }
+            (*job)(index);
+            std::lock_guard<std::mutex> lock(m_);
+            if (--pending_ == 0)
+                done_.notify_one();
+        }
+    }
+    std::vector<std::thread> threads_;
+    std::mutex m_;
+    std::condition_variable cv_, done_;
+    const std::function<void(int)> *job_ = nullptr;
+    long long generation_ = 0;
+    int pending_ = 0;
+    bool stop_ = false;
+};
 
 typedef struct Hqdn3dData {
     VSNode *clip;
@@ -55,6 +119,8 @@ typedef struct Hqdn3dData {
     unsigned int *prevLine[3] = { nullptr, nullptr, nullptr };
     bool process[3];
     int last_frame = -1; // the last frame returned by hqdn3d
+    RowPool *pool = nullptr;  // rows of a frame on several threads, nullptr with one thread
+    std::vector<std::atomic<int>> *progress[3] = { nullptr, nullptr, nullptr };  // columns finished per row
 } Hqdn3dData;
 
 static void
@@ -63,9 +129,11 @@ VS_CC hqdn3dFree(void *instanceData, VSCore *core, const VSAPI *vsapi) {
 
     Hqdn3dData *d = (Hqdn3dData *)instanceData;
 
+    delete d->pool;
     for (int p = 0; p < d->vi->format.numPlanes; p++) {
         free(d->prevLine[p]);
         free(d->prevFrame[p]);
+        delete d->progress[p];
     }
 
     vsapi->freeNode(d->clip);
@@ -95,7 +163,7 @@ loadPixel(const uint16_t sample, const int inShift, const int peak) {
     return static_cast<unsigned int>(std::min<int>(sample, peak)) << inShift;
 }
 
-template <typename PixelT>
+template <typename PixelT, bool Sync>
 static void
 deNoise(
       const uint8_t * srcPlane
@@ -113,8 +181,12 @@ deNoise(
     , const int inShift
     , const int peak
     , const int lutShift
+    , const int firstRow
+    , const int rowStep
+    , std::atomic<int> *progress
 ) {
     static const unsigned int ROUND_LINE  = 0x1000007F;
+    constexpr int kBlock = 64;
     static const unsigned int SHIFT_LINE  = 8;
     // Rounds like the original 0x10007FFF: ties go down.
     const unsigned int roundPixel = (1u << (inShift - 1)) - 1;
@@ -122,7 +194,7 @@ deNoise(
     const int srcPitch = srcStride / static_cast<int>(sizeof(PixelT));
     const int tarPitch = tarStride / static_cast<int>(sizeof(PixelT));
 
-    for (int row = 0; row < frameHeight; ++row) {
+    for (int row = firstRow; row < frameHeight; row += rowStep) {
         const PixelT *srcRow = reinterpret_cast<const PixelT *>(srcPlane) + row * srcPitch;
         PixelT *tarRow = tarPlane
             ? reinterpret_cast<PixelT *>(tarPlane) + row * tarPitch
@@ -132,6 +204,15 @@ deNoise(
          */
         unsigned int prevPixel = 0;
         for (int col = 0; col < frameWidth; ++col) {
+            // prevLine[col] belongs to the row above until that row has passed this block
+            if (Sync && col % kBlock == 0) {
+                const int need = std::min(col + kBlock, frameWidth);
+                if (row > 0)
+                    while (progress[row - 1].load(std::memory_order_acquire) < need)
+                        std::this_thread::yield();
+                if (col > 0)
+                    progress[row].store(col, std::memory_order_release);
+            }
             const unsigned int curPixel = loadPixel(srcRow[col], inShift, peak);
             // Correlate current pixel with previous pixel
             prevPixel = col == 0
@@ -171,6 +252,8 @@ deNoise(
             if (tarRow)
                 tarRow[col] = static_cast<PixelT>((resPix + roundPixel) >> inShift);
         }
+        if (Sync)
+            progress[row].store(frameWidth, std::memory_order_release);
     }
 }
 
@@ -183,13 +266,11 @@ static void filterFrame(
 ) {
     const VSVideoFormat *srcFrameFmt = vsapi->getVideoFrameFormat(srcFrame);
 
-    for (int plane = 0; plane < srcFrameFmt->numPlanes; plane++) {
-        if (!usrData->process[plane])
-            continue;
-
+    auto planeJob = [&](int plane, int firstRow, int rowStep, std::atomic<int> *progress) {
+        // the variant without row synchronisation keeps the single-thread loop as lean as before
         auto deNoiseFn = srcFrameFmt->bytesPerSample == 1
-            ? deNoise<uint8_t>
-            : deNoise<uint16_t>;
+            ? (progress ? deNoise<uint8_t, true> : deNoise<uint8_t, false>)
+            : (progress ? deNoise<uint16_t, true> : deNoise<uint16_t, false>);
 
         deNoiseFn(
               vsapi->getReadPtr(srcFrame, plane)
@@ -207,9 +288,70 @@ static void filterFrame(
             , usrData->inShift
             , usrData->peak
             , usrData->lutShift
+            , firstRow
+            , rowStep
+            , progress
         );
+    };
+
+    if (!usrData->pool) {
+        for (int plane = 0; plane < srcFrameFmt->numPlanes; plane++)
+            if (usrData->process[plane])
+                planeJob(plane, 0, 1, nullptr);
+        return;
     }
 
+    // Every pool thread gets one task: (plane, first row, row step). The planes share the threads by their size; with
+    // fewer than two threads per plane the planes run one after another, each with all threads.
+    struct Task { int plane, first, step; };
+    std::vector<Task> tasks;
+    const int threads = usrData->pool->size();
+    auto runTasks = [&] {
+        usrData->pool->run([&](int index) {
+            if (index < static_cast<int>(tasks.size())) {
+                const Task &t = tasks[static_cast<size_t>(index)];
+                planeJob(t.plane, t.first, t.step, usrData->progress[t.plane]->data());
+            }
+        });
+    };
+    int planesToDo = 0;
+    for (int plane = 0; plane < srcFrameFmt->numPlanes; plane++)
+        planesToDo += usrData->process[plane];
+    if (threads < 2 * planesToDo) {
+        for (int plane = 0; plane < srcFrameFmt->numPlanes; plane++) {
+            if (!usrData->process[plane])
+                continue;
+            const int share = std::min(threads, vsapi->getFrameHeight(srcFrame, plane));
+            tasks.clear();
+            for (int i = 0; i < share; i++)
+                tasks.push_back({plane, i, share});
+            for (auto &p : *usrData->progress[plane])
+                p.store(0, std::memory_order_relaxed);
+            runTasks();
+        }
+        return;
+    }
+    long long total = 0;
+    for (int plane = 0; plane < srcFrameFmt->numPlanes; plane++)
+        if (usrData->process[plane])
+            total += static_cast<long long>(vsapi->getFrameWidth(srcFrame, plane)) * vsapi->getFrameHeight(srcFrame, plane);
+    int left = threads;
+    int remainingPlanes = planesToDo;
+    for (int plane = 0; plane < srcFrameFmt->numPlanes; plane++) {
+        if (!usrData->process[plane])
+            continue;
+        const int height = vsapi->getFrameHeight(srcFrame, plane);
+        const long long size = static_cast<long long>(vsapi->getFrameWidth(srcFrame, plane)) * height;
+        int share = remainingPlanes == 1 ? left : static_cast<int>(threads * size / std::max(total, 1LL));
+        share = std::max(1, std::min({share, height, left - (remainingPlanes - 1)}));
+        for (int i = 0; i < share; i++)
+            tasks.push_back({plane, i, share});
+        left -= share;
+        --remainingPlanes;
+        for (auto &p : *usrData->progress[plane])
+            p.store(0, std::memory_order_relaxed);
+    }
+    runTasks();
 }
 
 static const VSFrame *VS_CC hqdn3dGetFrame(
@@ -430,6 +572,17 @@ static void VS_CC hqdn3dCreate(
 
 
     Hqdn3dData *data = new Hqdn3dData(d);
+
+    // Rows on as many threads as the core uses; the result does not depend on the thread count.
+    VSCoreInfo info;
+    vsapi->getCoreInfo(core, &info);
+    if (info.numThreads > 1) {
+        data->pool = new RowPool(info.numThreads - 1);
+        for (int p = 0; p < data->vi->format.numPlanes; p++) {
+            const int height = p ? data->vi->height >> data->vi->format.subSamplingH : data->vi->height;
+            data->progress[p] = new std::vector<std::atomic<int>>(static_cast<size_t>(height));
+        }
+    }
 
     // The filter keeps temporal state, so frames must be requested one at a
     // time (fmFrameState), and it may request earlier frames (rpGeneral).
